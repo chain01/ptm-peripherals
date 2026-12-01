@@ -1,0 +1,4 @@
+*/project/build_*/
+__pycache__/
+.sconsign.dblite
+.DS_Store

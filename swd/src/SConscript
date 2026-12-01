@@ -1,0 +1,8 @@
+import os
+from building import *
+
+here = GetCurrentDir()
+sources = Glob("*.c") + Glob("arm_dap/*.c")
+group = DefineGroup("Applications", sources, depend=[""],
+                    CPPPATH=[here, os.path.join(here, "arm_dap")])
+Return("group")

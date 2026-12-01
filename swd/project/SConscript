@@ -1,0 +1,9 @@
+import os
+from building import *
+
+Import("SIFLI_SDK")
+objs = SConscript(os.path.join(SIFLI_SDK, "SConscript"),
+                  variant_dir="sifli_sdk", duplicate=0)
+objs += SConscript(os.path.join(GetCurrentDir(), "../src/SConscript"),
+                   variant_dir="src", duplicate=0)
+Return("objs")
