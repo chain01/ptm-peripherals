@@ -31,7 +31,17 @@ void usb_status_line(const char *format, ...) __attribute__((format(printf, 1, 2
 void usb_phy_run(void);
 void usb_phy_reconnect(void);
 void usb_device_reset(void);
-void usb_device_token(uint8_t pid, uint16_t encoded);
+void usb_device_drop_packet(void);
+struct usb_in_choice {
+    const struct usb_wave *wave;
+    uint16_t token;
+    uint8_t ack;
+};
+void usb_device_in_choices(struct usb_in_choice choices[2]);
+const struct usb_wave *usb_device_other_in(uint16_t field);
+void usb_device_in_sent(unsigned ack, bool sent);
+const struct usb_wave *usb_device_out_response(unsigned pid);
+void usb_device_out_sent(unsigned pid, const uint8_t *payload, bool crc_ok, bool sent);
 void usb_device_packet(const uint8_t *packet, unsigned length, bool data_crc_ok);
 
 #endif

@@ -37,9 +37,9 @@ def board_status(port):
 def interrupt_trial(device, port, burst):
     if device.read(8, 30):
         raise RuntimeError("Unexpected interrupt report before the test burst")
-    reply = shell(port, f"usbmouse report {burst}")
-    if b"report queued" not in reply:
-        raise RuntimeError(f"Firmware did not queue the burst: {reply!r}")
+    # Begin draining HID immediately. USB-to-UART bridges can buffer the
+    # prompt while the mouse is already filling the host's HID queue.
+    command(port, f"usbmouse report {burst}")
     quiet_since = now() + 20_000_000
     arrivals = []
     for index in range(burst):
@@ -50,6 +50,9 @@ def interrupt_trial(device, port, burst):
         if bytes(packet) != NEUTRAL:
             raise RuntimeError(f"Interrupt report {index + 1}/{burst}: {packet!r}")
         arrivals.append(arrived)
+    reply = port.read_until(b"msh />")
+    if not reply.endswith(b"msh />") or b"report queued" not in reply:
+        raise RuntimeError(f"Firmware did not queue the burst: {reply!r}")
     # Report 50 is the earliest timing boundary, as in the original 250-report test.
     quiet = [arrival for arrival in arrivals[49:] if arrival >= quiet_since]
     if len(quiet) < 2:
@@ -130,8 +133,12 @@ def benchmark(device, port, rounds, reads, burst):
     print(f"EP0 host attempts={reads * rounds}, firmware SETUP delta={setups}")
     if setups < len(durations):
         raise RuntimeError("Firmware observed fewer SETUPs than completed control reads")
-    for name in ("resets", "bad_CRC", "TX_abort"):
-        print(f"{name} delta={final[name] - initial[name]}")
+    print(f"TX_late delta={final['TX_late'] - initial['TX_late']} (expired responses skipped)")
+    faults = {k: final[k] - initial[k] for k in ("resets", "bad_CRC", "TX_abort", "RX_overflow")}
+    for name, delta in faults.items():
+        print(f"{name} delta={delta}")
+    if received != expected or acked != expected or total_errors or any(faults.values()):
+        raise RuntimeError("HID reports, hardware counters or control reads did not match")
 
 
 def main():

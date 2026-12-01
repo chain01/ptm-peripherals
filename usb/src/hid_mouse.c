@@ -31,10 +31,10 @@ static uint8_t crc5_table[2048];
 static uint32_t wire_byte[12][256];
 static struct usb_wave ack, nak, stall, zlp1, mouse[2], ctrl_data;
 static uint8_t address, configuration, idle, protocol, ep1_toggle;
-static uint16_t ep1_token;
+static uint16_t ep0_token, ep1_token;
 static bool halted;
 static unsigned pending_reports;
-static uint32_t last_report_tick;
+static rt_tick_t last_report_tick, idle_period, next_idle_period;
 static volatile unsigned setup_count, in_count, report_acks, bad_crc;
 enum control_stage { STALL_STAGE, DATA_IN, STATUS_OUT, STATUS_IN, DONE };
 enum change { NO_CHANGE, ADDRESS, CONFIG, INTERFACE, IDLE, PROTOCOL, HALT, CLEAR_HALT };
@@ -49,7 +49,7 @@ static struct {
     uint8_t scratch[64];
 } ep0;
 static unsigned awaiting_ack, token;
-enum { ACK_NONE, ACK_EP0, ACK_STATUS, ACK_MOUSE };
+enum { ACK_NONE, ACK_EP0, ACK_STATUS, ACK_MOUSE, REJECT_EP0 };
 
 static USB_FAST uint16_t data_crc(const uint8_t *bytes, unsigned length)
 {
@@ -131,8 +131,14 @@ static void init_packets(void)
 static void set_address(uint8_t value)
 {
     address = value;
+    ep0_token = value | (crc5_table[value] << 11);
     unsigned field = value | (1U << 7);
     ep1_token = field | (crc5_table[field] << 11);
+}
+
+USB_FAST void usb_device_drop_packet(void)
+{
+    token = awaiting_ack = 0;
 }
 
 void usb_device_reset(void)
@@ -142,7 +148,8 @@ void usb_device_reset(void)
     protocol = 1;
     halted = false;
     pending_reports = 0;
-    token = awaiting_ack = 0;
+    idle_period = next_idle_period = 0;
+    usb_device_drop_packet();
     ep0.stage = DONE;
     ep0.change = NO_CHANGE;
 }
@@ -227,7 +234,11 @@ static void setup_request(const uint8_t *s)
         if (!value && !index && length == 1) control_read(&configuration, 1, length);
         break;
     case 0x8000: case 0x8100: case 0x8200:
-        if (!value && length == 2 && (index == 0 || (request == 0x8200 && (index == 0x80 || index == 0x81)))) {
+        if (!value && length == 2 &&
+            ((request == 0x8000 && index == 0) ||
+             (request == 0x8100 && configuration && index == 0) ||
+             (request == 0x8200 && (index == 0 || index == 0x80 ||
+                                    (configuration && index == 0x81))))) {
             ep0.scratch[0] = request == 0x8200 && index == 0x81 && halted;
             ep0.scratch[1] = 0;
             control_read(ep0.scratch, 2, length);
@@ -266,6 +277,8 @@ static void commit_control(void)
     case CONFIG:
         configuration = ep0.value;
         pending_reports = configuration != 0;
+        last_report_tick = rt_tick_get();
+        idle_period = next_idle_period;
         /* Reinitialise the interrupt endpoint on either SET_CONFIGURATION or
          * SET_INTERFACE, including when the current setting is selected. */
         /* fall through */
@@ -273,7 +286,17 @@ static void commit_control(void)
         ep1_toggle = 0;
         halted = false;
         break;
-    case IDLE: idle = ep0.value; break;
+    case IDLE: {
+        rt_tick_t elapsed = rt_tick_get() - last_report_tick;
+        rt_tick_t guard = rt_tick_from_millisecond(4);
+        idle = ep0.value;
+        next_idle_period = rt_tick_from_millisecond(idle * 4U);
+        /* HID 1.11 7.2.4: preserve the report already due within 4 ms.
+         * A shortening outside this interval takes effect from the last ACK. */
+        if (!idle_period || (elapsed < idle_period && idle_period - elapsed >= guard))
+            idle_period = next_idle_period;
+        break;
+    }
     case PROTOCOL: protocol = ep0.value; break;
     case HALT: halted = true; break;
     case CLEAR_HALT: halted = false; ep1_toggle = 0; break;
@@ -290,6 +313,7 @@ static void acknowledged(void)
         ep1_toggle ^= 1;
         if (pending_reports) --pending_reports;
         last_report_tick = rt_tick_get();
+        idle_period = next_idle_period;
         ++report_acks;
         break;
     case ACK_STATUS: commit_control(); break;
@@ -303,37 +327,66 @@ static void acknowledged(void)
     awaiting_ack = ACK_NONE;
 }
 
-static USB_FAST void in_token(unsigned ep)
+USB_FAST void usb_device_in_choices(struct usb_in_choice choices[2])
 {
-    const struct usb_wave *response = &stall;
-    if (ep == 0) {
-        if (ep0.stage != STALL_STAGE) response = &nak;
-        if (ep0.stage == DATA_IN) { response = ep0.reply; awaiting_ack = ACK_EP0; }
-        if (ep0.stage == STATUS_IN) { response = &zlp1; awaiting_ack = ACK_STATUS; }
-    } else if (ep == 1 && configuration && !halted) {
-        if (pending_reports ||
-            (idle && rt_tick_get() - last_report_tick >= rt_tick_from_millisecond(idle * 4U))) {
-            response = &mouse[ep1_toggle];
-            awaiting_ack = ACK_MOUSE;
-        } else response = &nak;
-    }
-    if (!usb_phy_send(response)) awaiting_ack = ACK_NONE;
+    choices[0].token = ep0_token;
+    choices[0].wave = &nak;
+    choices[0].ack = ACK_NONE;
+    if (ep0.stage == STALL_STAGE) choices[0].wave = &stall;
+    if (ep0.stage == STATUS_OUT) { choices[0].wave = &stall; choices[0].ack = REJECT_EP0; }
+    if (ep0.stage == DATA_IN) { choices[0].wave = ep0.reply; choices[0].ack = ACK_EP0; }
+    if (ep0.stage == STATUS_IN) { choices[0].wave = &zlp1; choices[0].ack = ACK_STATUS; }
+
+    choices[1].token = ep1_token;
+    choices[1].ack = ACK_NONE;
+    if (!configuration || halted) choices[1].wave = &stall;
+    else if (pending_reports || (idle_period && rt_tick_get() - last_report_tick >= idle_period)) {
+        choices[1].wave = &mouse[ep1_toggle];
+        choices[1].ack = ACK_MOUSE;
+    } else choices[1].wave = &nak;
+}
+
+USB_FAST const struct usb_wave *usb_device_other_in(uint16_t encoded)
+{
+    if ((encoded & 127) != address) return NULL;
+    if (crc5_table[encoded & 0x7ff] != encoded >> 11) { ++bad_crc; return NULL; }
+    return &stall;
+}
+
+USB_FAST void usb_device_in_sent(unsigned ack_type, bool sent)
+{
+    token = 0;
+    if (sent && ack_type == REJECT_EP0) ep0.stage = STALL_STAGE;
+    awaiting_ack = sent && ack_type != REJECT_EP0 ? ack_type : ACK_NONE;
     ++in_count;
 }
 
-USB_FAST void usb_device_token(uint8_t pid, uint16_t encoded)
+USB_FAST const struct usb_wave *usb_device_out_response(unsigned pid)
+{
+    if (pid == PID_DATA0 && token == PID_SETUP) return &ack;
+    if (pid != PID_DATA1 || token != PID_OUT) return NULL;
+    if (ep0.stage == STALL_STAGE) return &stall;
+    if (ep0.stage == DATA_IN || ep0.stage == STATUS_OUT || ep0.stage == DONE) return &ack;
+    return &nak;
+}
+
+USB_FAST void usb_device_out_sent(unsigned pid, const uint8_t *payload, bool crc_ok, bool sent)
+{
+    usb_device_drop_packet();
+    if (!crc_ok) { ++bad_crc; return; }
+    if (!sent) return;
+    if (pid == PID_DATA0) setup_request(payload);
+    else if (ep0.stage == DATA_IN || ep0.stage == STATUS_OUT || ep0.stage == DONE) ep0.stage = DONE;
+}
+
+static USB_FAST void receive_token(uint8_t pid, uint16_t encoded)
 {
     token = awaiting_ack = 0;
-    if (pid == PID_IN && encoded == ep1_token) {
-        in_token(1);
-        return;
-    }
     if ((encoded & 127) != address) return;
     unsigned field = encoded & 0x7ff;
     if (crc5_table[field] != (encoded >> 11)) { ++bad_crc; return; }
     unsigned ep = field >> 7;
-    if (pid == PID_IN) in_token(ep);
-    else if (!ep) token = pid;
+    if (pid != PID_IN && !ep) token = pid;
 }
 
 USB_FAST void usb_device_packet(const uint8_t *p, unsigned n, bool data_crc_ok)
@@ -341,7 +394,7 @@ USB_FAST void usb_device_packet(const uint8_t *p, unsigned n, bool data_crc_ok)
     unsigned pid = p[0];
     if (pid == PID_ACK && n == 1) { acknowledged(); return; }
     if (pid == PID_IN || pid == PID_OUT || pid == PID_SETUP) {
-        if (n == 3) usb_device_token(pid, p[1] | ((unsigned)p[2] << 8));
+        if (n == 3) receive_token(pid, p[1] | ((unsigned)p[2] << 8));
         else token = awaiting_ack = 0;
         return;
     }
@@ -354,11 +407,13 @@ USB_FAST void usb_device_packet(const uint8_t *p, unsigned n, bool data_crc_ok)
     if (preceding == PID_SETUP && pid == PID_DATA0 && len == 8) {
         if (usb_phy_send(&ack)) setup_request(p + 1);
     } else if (preceding == PID_OUT) {
-        /* The host can terminate a control read early or repeat its status
-         * packet after a missed ACK. Only a rejected SETUP warrants STALL. */
+        /* The host can terminate a control read early or repeat its zero-length
+         * status packet after a missed ACK. A data payload is a protocol error. */
         if (pid == PID_DATA1 && !len &&
             (ep0.stage == DATA_IN || ep0.stage == STATUS_OUT || ep0.stage == DONE)) {
             if (usb_phy_send(&ack)) ep0.stage = DONE;
+        } else if (len && (ep0.stage == DATA_IN || ep0.stage == STATUS_OUT)) {
+            if (usb_phy_send(&stall)) ep0.stage = STALL_STAGE;
         } else usb_phy_send(ep0.stage == STALL_STAGE ? &stall : &nak);
     }
 }

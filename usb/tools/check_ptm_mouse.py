@@ -38,12 +38,19 @@ def command(port, text):
 def check_descriptors():
     # On macOS HIDAPI and libusb receive independent arrival notifications.
     deadline = time.monotonic() + 8
+    last_error = None
     while time.monotonic() < deadline:
         for dev in usb.core.find(find_all=True, idVendor=VID, idProduct=PID):
             try:
-                if dev.serial_number != SERIAL:
+                try:
+                    if dev.serial_number != SERIAL:
+                        continue
+                    config = dev.get_active_configuration()
+                except (usb.core.USBError, ValueError) as exc:
+                    # An old handle may still be listed while the new instance
+                    # is acquiring its address and string descriptors.
+                    last_error = exc
                     continue
-                config = dev.get_active_configuration()
                 interface = config[(0, 0)]
                 ep, = interface.endpoints()
                 actual = (dev.speed, dev.bMaxPacketSize0, config.bConfigurationValue,
@@ -56,7 +63,7 @@ def check_descriptors():
             finally:
                 usb.util.dispose_resources(dev)
         time.sleep(0.02)
-    raise TimeoutError("PTM mouse did not appear in the libusb device tree")
+    raise TimeoutError("PTM mouse descriptors were not available before the deadline") from last_error
 
 
 def test_cycle(port, reads, reports):
