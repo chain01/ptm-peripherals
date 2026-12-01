@@ -1,0 +1,5 @@
+from building import *
+
+group = DefineGroup("Applications", Glob("*.c"), depend=["PTM_GPIO_USB_MOUSE"],
+                    CPPPATH=[GetCurrentDir()])
+Return("group")

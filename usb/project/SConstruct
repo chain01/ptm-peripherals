@@ -1,0 +1,14 @@
+import os
+import rtconfig
+from building import *
+
+sdk = os.environ["SIFLI_SDK"]
+PrepareEnv()
+AddBootLoader(sdk, rtconfig.CHIP)
+SifliEnv()
+target = rtconfig.OUTPUT_DIR + rtconfig.TARGET_NAME + "." + rtconfig.TARGET_EXT
+objs = PrepareBuilding(None)
+env = GetCurrentEnv()
+DoBuilding(target, objs)
+AddFTAB(sdk, rtconfig.CHIP, env)
+GenDownloadScript(env)

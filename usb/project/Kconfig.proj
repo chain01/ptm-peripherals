@@ -1,0 +1,8 @@
+config CUSTOM_MEM_MAP
+    bool
+    select custom_mem_map
+    default y if !SOC_SIMULATOR
+
+config PTM_GPIO_USB_MOUSE
+    bool "PTM full-speed HID mouse on native USB connector (PA35/PA36)"
+    depends on SOC_SF32LB57X
